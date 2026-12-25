@@ -28,9 +28,15 @@ export class EmojiFontError extends Error {}
 /**
  * Turns a font into a loaded `FontFace`: from data in memory, or from a CSS
  * `url(…)` so the browser reads the file itself (no copy in memory, which
- * matters for large fonts). Injectable for tests.
+ * matters for large fonts). When `win` is given, constructs the `FontFace`
+ * inside that window so secondary documents (pop-outs, mobile sidebar
+ * WebViews) own their own instance. Injectable for tests.
  */
-export type FontLoader = (family: string, source: ArrayBuffer | string) => Promise<FontFace>;
+export type FontLoader = (
+	family: string,
+	source: ArrayBuffer | string,
+	win?: Window,
+) => Promise<FontFace>;
 
 /** Downloads and hashes files; injectable for tests. */
 export interface Downloader {
@@ -38,7 +44,14 @@ export interface Downloader {
 	sha256(data: ArrayBuffer): Promise<string>;
 }
 
-const browserLoader: FontLoader = (family, source) => new FontFace(family, source).load();
+interface WindowWithFontFace {
+	FontFace?: typeof FontFace;
+}
+
+const browserLoader: FontLoader = (family, source, win) => {
+	const Ctor = (win as WindowWithFontFace | undefined)?.FontFace ?? FontFace;
+	return new Ctor(family, source).load();
+};
 
 /**
  * Whether a loaded font really draws emoji on this device: `color` needs
@@ -107,10 +120,22 @@ const browserDownloader: Downloader = {
  * Everything lives in the plugin folder, so it is removed with the plugin.
  */
 export class EmojiFonts {
-	private face: FontFace | null = null;
-	/** Family the current face is registered under (browsers may report `face.family` quoted). */
-	private family = "";
-	private readonly documents = new Set<Document>();
+	/**
+	 * Active font in the main document, plus its path and URL so secondary
+	 * documents (desktop pop-outs, mobile sidebar/sheet WebViews) can load it too.
+	 */
+	private activeFont: {
+		face: FontFace;
+		family: string;
+		path: string;
+		source: string;
+		generation: number;
+	} | null = null;
+	/** Every document Notemoji renders into, with the `FontFace` added to its `document.fonts`. */
+	private readonly documents = new Map<
+		Document,
+		{ face: FontFace | null; generation: number; cleanup?: () => void }
+	>();
 	/** Only the most recent `apply` may change the font. */
 	private generation = 0;
 	private cannotDraw = false;
@@ -125,7 +150,7 @@ export class EmojiFonts {
 	) {}
 
 	get active(): boolean {
-		return this.face !== null;
+		return this.activeFont !== null;
 	}
 
 	/** The chosen style's file is on this device, but this device can't draw it (system emoji are shown). */
@@ -146,7 +171,8 @@ export class EmojiFonts {
 		try {
 			const url = this.adapter.getResourcePath(path);
 			const family = `${EMOJI_FONT_FAMILY} ${generation}`;
-			const face = await this.loader(family, `url(${JSON.stringify(url)})`);
+			const source = `url(${JSON.stringify(url)})`;
+			const face = await this.loader(family, source);
 			if (generation !== this.generation) return;
 			const color = style !== "file" && findEmojiSet(style)?.monochrome !== true;
 			if (!this.glyphCheck(face, family, color ? "color" : "visible")) {
@@ -154,7 +180,7 @@ export class EmojiFonts {
 				this.unload();
 				return;
 			}
-			this.use(face, family);
+			this.use(face, family, path, source, generation);
 		} catch (error) {
 			console.error(`[notemoji] Could not load the emoji font "${path}".`, error);
 			if (generation === this.generation) this.unload();
@@ -233,28 +259,76 @@ export class EmojiFonts {
 			await this.adapter.rmdir(this.ownFolder, true);
 	}
 
-	/** Makes the font available in a window (the main window and pop-outs). */
+	/**
+	 * Makes the font available in a document (main window, pop-out windows, and
+	 * mobile sidebar/sheet WebViews). Safe to call repeatedly for the same document.
+	 */
 	attach(doc: Document): void {
-		this.documents.add(doc);
-		if (!this.face) return;
-		doc.fonts.add(this.face);
-		doc.body.setCssProps({ [EMOJI_FONT_VARIABLE]: JSON.stringify(this.family) });
+		if (this.disposed || !doc.body || doc.defaultView?.closed) return;
+		let entry = this.documents.get(doc);
+		if (!entry) {
+			const win = doc.defaultView;
+			let cleanup: (() => void) | undefined;
+			if (win && win !== window && typeof win.addEventListener === "function") {
+				// Mobile sheets and some secondary WebViews do not fire `window-close`.
+				const onClose = () => this.detach(doc);
+				win.addEventListener("pagehide", onClose, { once: true });
+				cleanup = () => win.removeEventListener("pagehide", onClose);
+			}
+			entry = { face: null, generation: 0, cleanup };
+			this.documents.set(doc, entry);
+		}
+		const current = this.activeFont;
+		if (!current || entry.generation === current.generation) return;
+		entry.generation = current.generation;
+		doc.body.setCssProps({ [EMOJI_FONT_VARIABLE]: JSON.stringify(current.family) });
 		doc.body.addClass(EMOJI_FONT_CLASS);
+		const win = doc.defaultView;
+		if (!win || win === window) {
+			doc.fonts.add(current.face);
+			entry.face = current.face;
+			return;
+		}
+		// Separate window/WebView: load a FontFace in that window's own realm so
+		// Chromium and WebKit always accept and render it.
+		void this.loadInto(doc, win, current);
 	}
 
-	/** Forgets a closed window. */
+	/** Forgets a closed window or sheet. */
 	detach(doc: Document): void {
+		const entry = this.documents.get(doc);
+		if (!entry) return;
 		this.documents.delete(doc);
+		entry.cleanup?.();
+		if (entry.face && !doc.defaultView?.closed) {
+			try {
+				doc.fonts.delete(entry.face);
+			} catch {
+				// Window closed while detaching.
+			}
+		}
 	}
 
 	/** Stops using the font everywhere (keeps the files). */
 	unload(): void {
-		for (const doc of this.documents) {
-			if (this.face) doc.fonts.delete(this.face);
-			doc.body.removeClass(EMOJI_FONT_CLASS);
-			doc.body.setCssProps({ [EMOJI_FONT_VARIABLE]: "" });
+		this.activeFont = null;
+		for (const [doc, entry] of [...this.documents]) {
+			if (doc.defaultView?.closed) {
+				this.detach(doc);
+				continue;
+			}
+			try {
+				if (entry.face) doc.fonts.delete(entry.face);
+				doc.body.removeClass(EMOJI_FONT_CLASS);
+				doc.body.setCssProps({ [EMOJI_FONT_VARIABLE]: "" });
+			} catch {
+				// A secondary window may have closed between checks.
+				this.detach(doc);
+				continue;
+			}
+			entry.face = null;
+			entry.generation = 0;
 		}
-		this.face = null;
 	}
 
 	/**
@@ -265,13 +339,68 @@ export class EmojiFonts {
 		this.disposed = true;
 		this.generation += 1;
 		this.unload();
+		for (const entry of this.documents.values()) entry.cleanup?.();
+		this.documents.clear();
 	}
 
-	private use(face: FontFace, family: string): void {
+	private use(
+		face: FontFace,
+		family: string,
+		path: string,
+		source: string,
+		generation: number,
+	): void {
 		this.unload();
-		this.face = face;
-		this.family = family;
-		for (const doc of this.documents) this.attach(doc);
+		this.activeFont = { face, family, path, source, generation };
+		for (const doc of [...this.documents.keys()]) this.attach(doc);
+	}
+
+	private async loadInto(
+		doc: Document,
+		win: Window,
+		current: NonNullable<EmojiFonts["activeFont"]>,
+	): Promise<void> {
+		let face: FontFace;
+		try {
+			face = await this.loader(current.family, current.source, win);
+		} catch {
+			// A secondary WebView (e.g. an about:blank sidebar on mobile) may not
+			// be allowed to fetch the resource URL itself; fall back to bytes read
+			// through Obsidian's adapter.
+			try {
+				const data = await this.adapter.readBinary(current.path);
+				if (this.isStale(doc, current.generation)) return;
+				face = await this.loader(current.family, data, win);
+			} catch (error) {
+				console.error(
+					`[notemoji] Could not load the emoji font "${current.path}" in a secondary window.`,
+					error,
+				);
+				return;
+			}
+		}
+		if (this.isStale(doc, current.generation)) return;
+		const entry = this.documents.get(doc);
+		if (!entry) return;
+		try {
+			if (entry.face) doc.fonts.delete(entry.face);
+			doc.fonts.add(face);
+			entry.face = face;
+		} catch (error) {
+			console.error(
+				`[notemoji] Could not register the emoji font "${current.path}" in a secondary window.`,
+				error,
+			);
+		}
+	}
+
+	private isStale(doc: Document, generation: number): boolean {
+		return (
+			this.disposed ||
+			this.activeFont?.generation !== generation ||
+			!this.documents.has(doc) ||
+			doc.defaultView?.closed === true
+		);
 	}
 
 	private get ownFolder(): string {

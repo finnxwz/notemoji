@@ -36,15 +36,17 @@ const SYNC_DELAY_MS = 50;
 export class FileExplorerRenderer {
 	private readonly app: App;
 	private readonly source: ExplorerSource;
+	private readonly onDocument?: (doc: Document) => void;
 	private readonly views = new Set<FileExplorerView>();
 	private readonly observers = new Map<HTMLElement, MutationObserver>();
 	private timer: number | null = null;
 	private attachToken = 0;
 	private disposed = false;
 
-	constructor(app: App, source: ExplorerSource) {
+	constructor(app: App, source: ExplorerSource, onDocument?: (doc: Document) => void) {
 		this.app = app;
 		this.source = source;
+		this.onDocument = onDocument;
 	}
 
 	/** Connects to every open file explorer, renders icons and observes changes. */
@@ -133,6 +135,7 @@ export class FileExplorerRenderer {
 		}
 
 		for (const container of wanted) {
+			this.onDocument?.(container.ownerDocument);
 			if (this.observers.has(container)) continue;
 			const observer = new MutationObserver(() => this.scheduleSync());
 			observer.observe(container, { childList: true, subtree: true });
@@ -143,6 +146,10 @@ export class FileExplorerRenderer {
 	/** Single render pass: adds missing icons and removes stale ones. */
 	private sync(): void {
 		if (this.disposed) return;
+
+		for (const view of this.views) {
+			if (view.containerEl) this.onDocument?.(view.containerEl.ownerDocument);
+		}
 
 		const decorated = new Set<HTMLElement>();
 		// Walks the items that have an icon (usually few) rather than every

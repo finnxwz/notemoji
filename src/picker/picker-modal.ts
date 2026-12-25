@@ -45,6 +45,8 @@ export interface PickerOptions {
 	library: ObsidianIcons;
 	/** Pre-rendered emoji images; tiles fall back to text without them. */
 	sprites?: SpriteSource;
+	/** Called with the document the picker opens in (e.g. a mobile sidebar WebView). */
+	onDocument?: (doc: Document) => void;
 	/** Called with the chosen icon, or "" when the icon should be removed. */
 	onSubmit: (value: string) => void;
 }
@@ -122,6 +124,7 @@ export class PickerModal extends Modal {
 
 	async onOpen(): Promise<void> {
 		const { contentEl, options } = this;
+		options.onDocument?.(contentEl.ownerDocument);
 		this.libraryNames = options.library.list();
 		this.libraryNameSet = new Set(this.libraryNames);
 		this.modalEl.addClass("notemoji-picker-modal");

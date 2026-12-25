@@ -1647,6 +1647,62 @@ describe("emoji style", () => {
 		// Nor are the picker's images prepared again for it.
 		expect(rebuild).toHaveBeenCalledTimes(1);
 	});
+
+	it("registers the active emoji font in a separate sidebar WebView holding the file explorer", async () => {
+		const sidebarDoc = document.implementation.createHTMLDocument("sidebar-left");
+		const sidebarFonts = new Set<FontFace>();
+		const sidebarLoaded: string[] = [];
+		class SidebarFontFace {
+			constructor(readonly family: string) {}
+			load() {
+				sidebarLoaded.push(this.family);
+				return Promise.resolve(this);
+			}
+		}
+		const sidebarWin = {
+			closed: false,
+			FontFace: SidebarFontFace,
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn(),
+		};
+		Object.defineProperty(sidebarDoc, "fonts", { value: sidebarFonts, configurable: true });
+		Object.defineProperty(sidebarDoc, "defaultView", { value: sidebarWin, configurable: true });
+		// Simulate Obsidian's DOM helpers on the sidebar body.
+		Object.assign(sidebarDoc.body, {
+			addClass: (...classes: string[]) => sidebarDoc.body.classList.add(...classes),
+			removeClass: (...classes: string[]) => sidebarDoc.body.classList.remove(...classes),
+			hasClass: (cls: string) => sidebarDoc.body.classList.contains(cls),
+			setCssProps: (props: Record<string, string>) => {
+				for (const [name, value] of Object.entries(props)) {
+					if (value === "") sidebarDoc.body.style.removeProperty(name);
+					else sidebarDoc.body.style.setProperty(name, value);
+				}
+			},
+		});
+
+		const harness = await loadPlugin({
+			files: ["Note.md"],
+			data: { icons: { "Note.md": "🚀" }, settings: { emojiStyle: "twemoji" } },
+			adapterFiles: new Map([[`${FONTS}/${twemoji.file}`, download]]),
+			beforeLoad: (app) => {
+				const leaf = new WorkspaceLeaf(app.asApp);
+				leaf.view.getViewType = () => "file-explorer";
+				leaf.view.containerEl = sidebarDoc.createElement("div");
+				app.workspace.leaves.push(leaf);
+			},
+		});
+		await flush(20);
+
+		expect(sidebarLoaded).toHaveLength(1);
+		expect(sidebarFonts.size).toBe(1);
+		expect(sidebarDoc.body.classList.contains("notemoji-custom-font")).toBe(true);
+
+		await harness.plugin.style.select("system");
+		await flush(10);
+		expect(sidebarFonts.size).toBe(0);
+		expect(sidebarDoc.body.classList.contains("notemoji-custom-font")).toBe(false);
+		harness.unload();
+	});
 });
 
 it("gives the settings tab a colourful emoji icon", async () => {

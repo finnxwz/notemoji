@@ -33,8 +33,9 @@ Thank you for using my plugins and supporting my work! My plugins are designed t
 ## ⚠️ Feedback and support
 
 Want to report a bug, suggest a new feature, or share any feedback? You can use either:
+
 - This repository's **[GitHub Issues](https://github.com/finnxwz/notemoji/issues)** tab
-- The **[Support & Feedback Form](https://docs.google.com/forms/d/e/1FAIpQLSemDE-xt2X0N9riv2crN1FZNBXYUUaJsSk5GsM4JEE-D1PcfA/viewform)** *(no GitHub account needed)*
+- The **[Support & Feedback Form](https://docs.google.com/forms/d/e/1FAIpQLSemDE-xt2X0N9riv2crN1FZNBXYUUaJsSk5GsM4JEE-D1PcfA/viewform)** _(no GitHub account needed)_
 
 For bug reports, please include your Obsidian version, device/platform and a small example of what you expected to happen. Please remove any private note content before sharing examples.
 

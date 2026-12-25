@@ -265,3 +265,141 @@ describe("devices that can't draw a style", () => {
 		expect(fonts.active).toBe(true);
 	});
 });
+
+describe("secondary windows and mobile sidebar WebViews", () => {
+	function fakeSecondaryWindow() {
+		const listeners = new Map<string, Set<() => void>>();
+		const win = {
+			closed: false,
+			addEventListener(type: string, listener: () => void) {
+				let set = listeners.get(type);
+				if (!set) {
+					set = new Set();
+					listeners.set(type, set);
+				}
+				set.add(listener);
+			},
+			removeEventListener(type: string, listener: () => void) {
+				listeners.get(type)?.delete(listener);
+			},
+			close() {
+				this.closed = true;
+				for (const listener of [...(listeners.get("pagehide") ?? [])]) {
+					listeners.get("pagehide")?.delete(listener);
+					listener();
+				}
+			},
+		};
+		const fonts = new Set<FontFace>();
+		const doc = {
+			fonts,
+			body: document.createElement("body"),
+			defaultView: win,
+		} as unknown as Document & { fonts: Set<FontFace> };
+		return { doc, win, listeners };
+	}
+
+	it("loads a FontFace in each secondary window's own realm and cleans it up on unload", async () => {
+		const { loader, fonts, main } = setup();
+		const sidebar = fakeSecondaryWindow();
+		fonts.attach(sidebar.doc);
+		await fonts.download(twemoji);
+		await fonts.apply("twemoji", "");
+		await Promise.resolve();
+
+		expect(uses(main)).toBe(true);
+		expect(uses(sidebar.doc)).toBe(true);
+		expect(loader).toHaveBeenCalledWith(
+			expect.stringMatching(new RegExp(`^${EMOJI_FONT_FAMILY} \\d+$`)),
+			`url("app://local/${FOLDER}/twemoji.ttf")`,
+			sidebar.win,
+		);
+
+		await fonts.apply("system", "");
+		expect(uses(main)).toBe(false);
+		expect(uses(sidebar.doc)).toBe(false);
+	});
+
+	it("falls back to reading font bytes when a secondary WebView cannot fetch the resource URL", async () => {
+		const adapter = new FakeAdapter();
+		const bytes = data(24);
+		adapter.files.set(`${FOLDER}/twemoji.ttf`, bytes);
+		const loader = vi.fn(
+			(family: string, source: ArrayBuffer | string, win?: Window): Promise<FontFace> => {
+				if (win && typeof source === "string") {
+					return Promise.reject(new Error("blocked in about:blank"));
+				}
+				return Promise.resolve({ family: JSON.stringify(family) } as unknown as FontFace);
+			},
+		);
+		const fonts = new EmojiFonts(
+			adapter as unknown as DataAdapter,
+			FOLDER,
+			loader,
+			undefined,
+			() => true,
+		);
+		const main = fakeDocument();
+		const sidebar = fakeSecondaryWindow();
+		fonts.attach(main);
+		await fonts.apply("twemoji", "");
+		fonts.attach(sidebar.doc);
+		// Wait for URL rejection + readBinary + ArrayBuffer FontFace load.
+		for (let i = 0; i < 6; i++) await Promise.resolve();
+
+		expect(uses(sidebar.doc)).toBe(true);
+		expect(loader).toHaveBeenLastCalledWith(
+			expect.stringMatching(new RegExp(`^${EMOJI_FONT_FAMILY} \\d+$`)),
+			bytes,
+			sidebar.win,
+		);
+	});
+
+	it("ignores a stale secondary-window load after switching back to system emoji", async () => {
+		const adapter = new FakeAdapter();
+		adapter.files.set(`${FOLDER}/twemoji.ttf`, data(16));
+		let finishSecondary!: () => void;
+		const loader = vi.fn((family: string, _source: ArrayBuffer | string, win?: Window) => {
+			const face = { family: JSON.stringify(family) } as unknown as FontFace;
+			if (!win) return Promise.resolve(face);
+			return new Promise<FontFace>((resolve) => {
+				finishSecondary = () => resolve(face);
+			});
+		});
+		const fonts = new EmojiFonts(
+			adapter as unknown as DataAdapter,
+			FOLDER,
+			loader,
+			undefined,
+			() => true,
+		);
+		const main = fakeDocument();
+		const sidebar = fakeSecondaryWindow();
+		fonts.attach(main);
+		fonts.attach(sidebar.doc);
+		await fonts.apply("twemoji", "");
+		await fonts.apply("system", "");
+		finishSecondary();
+		await Promise.resolve();
+
+		expect(uses(sidebar.doc)).toBe(false);
+	});
+
+	it("forgets secondary windows automatically when they close", async () => {
+		const { fonts } = setup();
+		const sheet = fakeSecondaryWindow();
+		fonts.attach(sheet.doc);
+		await fonts.download(twemoji);
+		await fonts.apply("twemoji", "");
+		await Promise.resolve();
+		expect(uses(sheet.doc)).toBe(true);
+		expect(sheet.listeners.get("pagehide")?.size).toBe(1);
+
+		sheet.win.close();
+		expect(sheet.listeners.get("pagehide")?.size).toBe(0);
+		// Unloading afterwards does not touch the closed document.
+		const spy = vi.spyOn(sheet.doc.fonts, "delete");
+		fonts.unload();
+		expect(spy).not.toHaveBeenCalled();
+	});
+});

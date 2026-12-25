@@ -25,6 +25,8 @@ export class EmojiStyleSection {
 		parentEl: HTMLElement,
 	) {
 		this.el = parentEl.createDiv({ cls: "notemoji-styles-section" });
+		// On mobile (Obsidian 1.16+), settings open in their own sheet document.
+		this.plugin.style.fonts.attach(this.el.ownerDocument);
 		this.fileInput = parentEl.createEl("input", {
 			cls: "notemoji-hidden-input",
 			attr: {

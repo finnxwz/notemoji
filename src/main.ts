@@ -101,7 +101,9 @@ export default class NotemojiPlugin extends Plugin {
 					? this.customIcons.url(icon.id)
 					: this.libraryIcons.url(icon.name),
 		};
-		this.explorer = new FileExplorerRenderer(this.app, source);
+		this.explorer = new FileExplorerRenderer(this.app, source, (doc) =>
+			this.style.fonts.attach(doc),
+		);
 		this.titles = new TitleDecorations(this.app, source, (file) => this.openPicker(file));
 		this.links = new LinkIcons(this.app, source, () => this.data.settings.showInLinks);
 		this.registerMarkdownPostProcessor(this.links.postProcessor);
@@ -170,11 +172,27 @@ export default class NotemojiPlugin extends Plugin {
 	}
 
 	private initialize(late: boolean): void {
+		this.attachWorkspaceDocuments();
 		this.explorer.attach();
 		this.scheduleTitleSync();
 		this.style.start();
 		// Notes already shown in reading view were rendered without the emoji at their links.
 		if (late && this.data.settings.showInLinks) this.links.rerenderReadingViews();
+	}
+
+	/**
+	 * Registers the active emoji font in every document the workspace currently
+	 * renders into: main window, mobile sidebar WebViews and open pop-out windows.
+	 */
+	private attachWorkspaceDocuments(): void {
+		this.style.fonts.attach(document);
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			const doc = leaf.view?.containerEl?.ownerDocument;
+			if (doc) this.style.fonts.attach(doc);
+			const container =
+				typeof leaf.getContainer === "function" ? leaf.getContainer() : undefined;
+			if (container?.doc) this.style.fonts.attach(container.doc);
+		});
 	}
 
 	// ------------------------------------------------------------------ wiring
@@ -186,11 +204,18 @@ export default class NotemojiPlugin extends Plugin {
 		// tabs, views and their titles change with the layout.
 		this.registerEvent(
 			workspace.on("layout-change", () => {
+				this.attachWorkspaceDocuments();
 				this.explorer.attach();
 				this.scheduleTitleSync();
 			}),
 		);
-		this.registerEvent(workspace.on("active-leaf-change", () => this.scheduleTitleSync()));
+		this.registerEvent(
+			workspace.on("active-leaf-change", (leaf) => {
+				const doc = leaf?.view?.containerEl?.ownerDocument;
+				if (doc) this.style.fonts.attach(doc);
+				this.scheduleTitleSync();
+			}),
+		);
 		// Pop-out windows need the emoji font too.
 		this.registerEvent(workspace.on("css-change", () => this.style.themeChanged()));
 		this.registerEvent(
@@ -299,6 +324,7 @@ export default class NotemojiPlugin extends Plugin {
 			current,
 			recent: this.icons.recent,
 			sprites: this.style.sprites,
+			onDocument: (doc) => this.style.fonts.attach(doc),
 			custom: {
 				list: () => Promise.resolve(this.customIcons.list()),
 				url: (id) => this.customIcons.url(id),
